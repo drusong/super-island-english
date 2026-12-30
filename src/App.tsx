@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Award,
   BookOpen,
   Box,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  CloudOff,
   History,
   Play,
+  RefreshCw,
   Sparkles,
   Star,
   Volume2,
@@ -36,6 +39,7 @@ import { WordQuiz, type WordQuizResult } from './components/WordQuiz'
 import { SentenceQuiz, type SentenceQuizResult } from './components/SentenceQuiz'
 import { VictoryModal } from './components/VictoryModal'
 import { ProgressDrawer } from './components/ProgressDrawer'
+import { CloudSyncModal } from './components/CloudSyncModal'
 import { soundEngine } from './utils/audio'
 import {
   buildSentenceQuestion,
@@ -48,6 +52,17 @@ import {
   WORD_BATCH_SIZE,
   WORD_MAX_OVERLAP,
 } from './utils/gameEngine'
+import {
+  consumeSyncCodeFromUrl,
+  loadLastSyncedAt,
+  loadSavedCloudCode,
+  pullProgressFromCloud,
+  pushProgressToCloud,
+  saveCloudCode,
+  saveLastSyncedAt,
+  type SyncStatus,
+} from './utils/cloudSync'
+import { mergePlayerProgress } from './utils/mergeProgress'
 import { createDefaultProgress, loadProgress, saveProgress } from './utils/storage'
 
 const SPARKY_LINES = [
@@ -77,6 +92,22 @@ interface VictorySummary {
 
 export default function App() {
   const [progress, setProgress] = useState<PlayerProgress>(() => loadProgress())
+  const progressRef = useRef<PlayerProgress>(progress)
+  progressRef.current = progress
+
+  // Cloud Sync state (auto-binds `?sync=<code>` from shared link if present)
+  const [initialUrlCode] = useState<string | null>(() => consumeSyncCodeFromUrl())
+  const [cloudCode, setCloudCode] = useState<string | null>(
+    () => initialUrlCode ?? loadSavedCloudCode()
+  )
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(() => loadLastSyncedAt())
+  const [syncError, setSyncError] = useState<string | null>(null)
+  const [cloudModalOpen, setCloudModalOpen] = useState(false)
+  const [cloudToast, setCloudToast] = useState<string | null>(
+    initialUrlCode ? `☁️ 已通过分享链接连接云端档案：${initialUrlCode}` : null
+  )
+
   const [scope, setScope] = useState<ScopeKey>('u0-u4')
   const [showSingleUnits, setShowSingleUnits] = useState(false)
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null)
@@ -92,6 +123,161 @@ export default function App() {
   useEffect(() => {
     saveProgress(progress)
   }, [progress])
+
+  useEffect(() => {
+    if (!cloudToast) return
+    const t = window.setTimeout(() => setCloudToast(null), 3800)
+    return () => window.clearTimeout(t)
+  }, [cloudToast])
+
+  // Pull & losslessly merge cloud progress into local (and push back if local had unseen offline sessions)
+  const syncBidirectional = useCallback(
+    async (code: string, localSnapshot: PlayerProgress): Promise<boolean> => {
+      setSyncStatus('syncing')
+      setSyncError(null)
+      const pullRes = await pullProgressFromCloud(code)
+      if (!pullRes.ok) {
+        setSyncStatus('offline')
+        setSyncError(pullRes.error ?? '云端暂时无法连接')
+        return false
+      }
+
+      if (!pullRes.exists || !pullRes.progress) {
+        // Brand new cloud profile — push current local snapshot up
+        const pushRes = await pushProgressToCloud(code, localSnapshot, false)
+        if (!pushRes.ok) {
+          setSyncStatus('error')
+          setSyncError(pushRes.error ?? '上传云端失败')
+          return false
+        }
+        const syncedTime = pushRes.updatedAt ?? new Date().toISOString()
+        saveLastSyncedAt(syncedTime)
+        setLastSyncedAt(syncedTime)
+        setSyncStatus('synced')
+        return true
+      }
+
+      // Cloud exists: merge cloud + local losslessly (keeping local device audio/3D settings)
+      const merged = mergePlayerProgress(localSnapshot, pullRes.progress, {
+        keepExistingSettings: true,
+        preferIncomingName: true,
+      })
+      setProgress(merged)
+
+      // Check if local contributed any record/achievement not yet in cloud
+      const cloudRecordIds = new Set(pullRes.progress.records.map((r) => r.id))
+      const localHasNewRecords = merged.records.some((r) => !cloudRecordIds.has(r.id))
+      const localHasNewAch = Object.keys(merged.unlockedAchievements).some(
+        (k) => !pullRes.progress!.unlockedAchievements[k]
+      )
+      const localChangedName =
+        localSnapshot.playerName !== '小小探险家' &&
+        localSnapshot.playerName !== pullRes.progress.playerName
+
+      if (localHasNewRecords || localHasNewAch || localChangedName) {
+        const pushRes = await pushProgressToCloud(code, merged, false)
+        if (pushRes.ok && pushRes.progress) {
+          const finalMerged = mergePlayerProgress(merged, pushRes.progress, {
+            keepExistingSettings: true,
+            preferIncomingName: true,
+          })
+          setProgress(finalMerged)
+          const syncedTime = pushRes.updatedAt ?? new Date().toISOString()
+          saveLastSyncedAt(syncedTime)
+          setLastSyncedAt(syncedTime)
+          setSyncStatus('synced')
+          return true
+        }
+      }
+
+      const syncedTime = pullRes.updatedAt ?? new Date().toISOString()
+      saveLastSyncedAt(syncedTime)
+      setLastSyncedAt(syncedTime)
+      setSyncStatus('synced')
+      return true
+    },
+    []
+  )
+
+  const pushLatestToCloud = useCallback(
+    async (code: string, snapshot: PlayerProgress, replace = false) => {
+      setSyncStatus('syncing')
+      setSyncError(null)
+      const res = await pushProgressToCloud(code, snapshot, replace)
+      if (!res.ok) {
+        setSyncStatus('offline')
+        setSyncError(res.error ?? '网络离线，成绩已保存在本机')
+        return
+      }
+      if (res.progress && !replace) {
+        const merged = mergePlayerProgress(snapshot, res.progress, {
+          keepExistingSettings: true,
+          preferIncomingName: true,
+        })
+        setProgress(merged)
+      }
+      const syncedTime = res.updatedAt ?? new Date().toISOString()
+      saveLastSyncedAt(syncedTime)
+      setLastSyncedAt(syncedTime)
+      setSyncStatus('synced')
+    },
+    []
+  )
+
+  // Initial auto-sync on boot when cloudCode exists
+  useEffect(() => {
+    if (!cloudCode) return
+    void syncBidirectional(cloudCode, progressRef.current)
+  }, [cloudCode, syncBidirectional])
+
+  // Auto-refresh when returning to the tab (e.g. parent checking phone after kid finishes on iPad)
+  useEffect(() => {
+    if (!cloudCode) return
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !activeSession) {
+        void syncBidirectional(cloudCode, progressRef.current)
+      }
+    }
+    const handleOnline = () => {
+      void syncBidirectional(cloudCode, progressRef.current)
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('online', handleOnline)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('online', handleOnline)
+    }
+  }, [cloudCode, activeSession, syncBidirectional])
+
+  const handleConnectCloudCode = useCallback(
+    async (code: string): Promise<boolean> => {
+      const ok = await syncBidirectional(code, progressRef.current)
+      if (ok) {
+        saveCloudCode(code)
+        setCloudCode(code)
+        setCloudToast(`☁️ 云端同步已开启！档案码：${code}`)
+      }
+      return ok
+    },
+    [syncBidirectional]
+  )
+
+  const handleManualSync = useCallback(async () => {
+    if (!cloudCode) return
+    const ok = await syncBidirectional(cloudCode, progressRef.current)
+    if (ok) {
+      setCloudToast('✅ 云端成绩与成就已同步到最新！')
+    }
+  }, [cloudCode, syncBidirectional])
+
+  const handleDisconnectCloud = useCallback(() => {
+    saveCloudCode(null)
+    setCloudCode(null)
+    setSyncStatus('idle')
+    setLastSyncedAt(null)
+    setSyncError(null)
+    setCloudToast('已断开本机云同步，本机成绩已保留')
+  }, [])
 
   const emitSceneMood = useCallback((type: SceneMood, combo?: number) => {
     setSceneSignal({ type, combo, nonce: Date.now() + Math.random() })
@@ -226,7 +412,7 @@ export default function App() {
         totalStars: progress.totalStars + stars,
         fourSkillCorrectTotal:
           progress.fourSkillCorrectTotal + (payload.fourSkillFirstTryCorrect ?? 0),
-        records: [record, ...progress.records].slice(0, 200),
+        records: [record, ...progress.records].slice(0, 300),
         rotations: {
           ...progress.rotations,
           [rotKey]: session.nextRotationState,
@@ -254,6 +440,11 @@ export default function App() {
         newAchievements,
       })
 
+      // Automatically push to cloud if synced
+      if (cloudCode) {
+        void pushLatestToCloud(cloudCode, finalProgress, false)
+      }
+
       emitSceneMood('victory')
       if (newAchievements.length > 0) {
         soundEngine.playAchievement(progress.settings.soundEnabled)
@@ -261,7 +452,7 @@ export default function App() {
         soundEngine.playVictory(progress.settings.soundEnabled)
       }
     },
-    [emitSceneMood, progress]
+    [cloudCode, emitSceneMood, progress, pushLatestToCloud]
   )
 
   const handleWordComplete = useCallback(
@@ -304,6 +495,15 @@ export default function App() {
         signal={sceneSignal}
         onRobotTap={handleRobotTap}
       />
+
+      {/* Cloud Toast Banner */}
+      {cloudToast && (
+        <div className="pointer-events-none fixed top-4 left-1/2 z-50 -translate-x-1/2">
+          <div className="animate-pop rounded-full bg-slate-900/85 px-4 py-2 text-xs font-black text-white shadow-lg backdrop-blur-md">
+            {cloudToast}
+          </div>
+        </div>
+      )}
 
       {/* ==================== HOME VIEW ==================== */}
       {viewMode === 'home' && (
@@ -349,6 +549,38 @@ export default function App() {
 
             {/* Right Quick Action Pills */}
             <div className="flex flex-wrap items-center gap-2">
+              {/* Cloud Sync Pill */}
+              <button
+                type="button"
+                onClick={() => setCloudModalOpen(true)}
+                className={`glass-pill btn-toy flex items-center gap-1.5 rounded-2xl px-3 py-2 text-xs font-black sm:text-sm ${
+                  cloudCode
+                    ? syncStatus === 'offline' || syncStatus === 'error'
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                    : 'text-indigo-600'
+                }`}
+                title="云端跨设备自动同步设置"
+              >
+                {syncStatus === 'syncing' ? (
+                  <RefreshCw className="h-4 w-4 animate-spin text-sky-500" />
+                ) : cloudCode && (syncStatus === 'offline' || syncStatus === 'error') ? (
+                  <CloudOff className="h-4 w-4 text-amber-500" />
+                ) : (
+                  <Cloud className={`h-4 w-4 ${cloudCode ? 'text-emerald-500' : 'text-indigo-500'}`} />
+                )}
+                {cloudCode ? (
+                  <span className="flex items-center gap-1.5">
+                    <span className="max-w-24 truncate">{cloudCode}</span>
+                    {syncStatus === 'synced' && (
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    )}
+                  </span>
+                ) : (
+                  <span>云同步</span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setDrawerState({ open: true, tab: 'history' })}
@@ -643,6 +875,9 @@ export default function App() {
           record={victory.record}
           xpGained={victory.xpGained}
           newAchievements={victory.newAchievements}
+          cloudCode={cloudCode}
+          cloudSyncing={syncStatus === 'syncing'}
+          onOpenCloudSync={() => setCloudModalOpen(true)}
           onPlayNextBatch={() => startPractice(victory.record.mode, victory.record.scope)}
           onBackHome={() => setVictory(null)}
         />
@@ -654,12 +889,40 @@ export default function App() {
         initialTab={drawerState.tab}
         progress={progress}
         onClose={() => setDrawerState((prev) => ({ ...prev, open: false }))}
-        onUpdateName={(name) => setProgress((prev) => ({ ...prev, playerName: name }))}
-        onImportProgress={(data) => setProgress(data)}
+        onUpdateName={(name) => {
+          const updated = { ...progress, playerName: name }
+          setProgress(updated)
+          if (cloudCode) {
+            void pushLatestToCloud(cloudCode, updated, false)
+          }
+        }}
+        onImportProgress={(data) => {
+          setProgress(data)
+          if (cloudCode) {
+            void pushLatestToCloud(cloudCode, data, true)
+          }
+        }}
         onResetProgress={() => {
-          setProgress(createDefaultProgress())
+          const fresh = createDefaultProgress()
+          setProgress(fresh)
+          if (cloudCode) {
+            void pushLatestToCloud(cloudCode, fresh, true)
+          }
           setDrawerState({ open: false, tab: 'history' })
         }}
+      />
+
+      {/* ==================== CLOUD SYNC MODAL ==================== */}
+      <CloudSyncModal
+        open={cloudModalOpen}
+        cloudCode={cloudCode}
+        syncStatus={syncStatus}
+        lastSyncedAt={lastSyncedAt}
+        syncError={syncError}
+        onClose={() => setCloudModalOpen(false)}
+        onConnectCode={handleConnectCloudCode}
+        onManualSync={handleManualSync}
+        onDisconnect={handleDisconnectCloud}
       />
     </div>
   )

@@ -9,6 +9,8 @@ import {
   WORD_BATCH_SIZE,
   WORD_MAX_OVERLAP,
 } from '../src/utils/gameEngine.ts'
+import { isValidSyncCode, mergePlayerProgress } from '../src/utils/mergeProgress.ts'
+import { createDefaultProgress } from '../src/utils/storage.ts'
 
 // 1. Check curriculum counts
 const u04Words = getWordsForScope('u0-u4')
@@ -93,3 +95,64 @@ for (const s of allSentences) {
   }
 }
 console.log(`All ${allSentences.length} sentences x 10 shuffle generations verified OK!`)
+
+// 6. Verify multi-device lossless cloud merge
+assert.equal(isValidSyncCode('baobao2026'), true)
+assert.equal(isValidSyncCode('star-8888'), true)
+assert.equal(isValidSyncCode('ab'), false)
+assert.equal(isValidSyncCode('bad code!'), false)
+
+const devA = createDefaultProgress()
+devA.playerName = '乐乐'
+devA.totalStars = 3
+devA.xp = 145
+devA.unlockedAchievements = { first_voyage: '2026-12-30T08:00:00.000Z' }
+devA.records = [
+  {
+    id: 'rec-a',
+    mode: 'word',
+    scope: 'u0-u4',
+    scopeLabel: 'U0–U4 主线冒险',
+    completedAt: '2026-12-30T08:00:00.000Z',
+    durationSec: 65,
+    totalCount: 20,
+    firstTryCorrect: 20,
+    score: 100,
+    stars: 3,
+    maxCombo: 20,
+    overlapWithPrev: 0,
+    batchNumber: 1,
+    mistakes: [],
+  },
+]
+
+const devB = createDefaultProgress()
+devB.totalStars = 2
+devB.xp = 118
+devB.unlockedAchievements = { sentence_builder: '2026-12-30T09:00:00.000Z' }
+devB.records = [
+  {
+    id: 'rec-b',
+    mode: 'sentence',
+    scope: 'u0-u4',
+    scopeLabel: 'U0–U4 主线冒险',
+    completedAt: '2026-12-30T09:00:00.000Z',
+    durationSec: 90,
+    totalCount: 10,
+    firstTryCorrect: 8,
+    score: 80,
+    stars: 2,
+    maxCombo: 4,
+    overlapWithPrev: 0,
+    batchNumber: 1,
+    mistakes: [],
+  },
+]
+
+const merged = mergePlayerProgress(devA, devB)
+assert.equal(merged.records.length, 2, 'Merged records should keep both devices sessions')
+assert.equal(merged.records[0].id, 'rec-b', 'Newest record should be first')
+assert.equal(merged.totalStars, 5, 'Merged stars should sum across disjoint sessions')
+assert.equal(merged.playerName, '乐乐', 'Custom nickname must not be overwritten by default')
+assert.ok(merged.unlockedAchievements.first_voyage && merged.unlockedAchievements.sentence_builder)
+console.log('Multi-device lossless cloud merge verified OK!')

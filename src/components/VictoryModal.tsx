@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import confetti from 'canvas-confetti'
-import { Award, CheckCircle2, Clock, Flame, Home, RefreshCw, Star, Volume2 } from 'lucide-react'
+import { Award, CheckCircle2, Clock, Cloud, Flame, Home, RefreshCw, Star, Volume2 } from 'lucide-react'
 import type { AchievementDef, PracticeRecord } from '../types'
 import { soundEngine } from '../utils/audio'
 import { formatDuration, formatTimestamp, SENTENCE_MAX_OVERLAP, WORD_MAX_OVERLAP } from '../utils/gameEngine'
@@ -9,6 +9,9 @@ interface VictoryModalProps {
   record: PracticeRecord
   xpGained: number
   newAchievements: AchievementDef[]
+  cloudCode: string | null
+  cloudSyncing: boolean
+  onOpenCloudSync: () => void
   onPlayNextBatch: () => void
   onBackHome: () => void
 }
@@ -17,6 +20,9 @@ export function VictoryModal({
   record,
   xpGained,
   newAchievements,
+  cloudCode,
+  cloudSyncing,
+  onOpenCloudSync,
   onPlayNextBatch,
   onBackHome,
 }: VictoryModalProps) {
@@ -126,6 +132,41 @@ export function VictoryModal({
           <span className="rounded-full bg-purple-100 px-2.5 py-0.5 text-purple-700">
             +{xpGained} XP 经验
           </span>
+        </div>
+
+        {/* Cloud Sync Strip */}
+        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-2xl bg-sky-50/90 px-4 py-2 text-xs font-bold text-sky-800">
+          {cloudCode ? (
+            <>
+              <span className="flex items-center gap-1.5">
+                <Cloud className="h-4 w-4 text-sky-500" />
+                {cloudSyncing
+                  ? `正在将本次成绩同步到云端 (${cloudCode})...`
+                  : `本次成绩已自动云端同步（档案码：${cloudCode}）`}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenCloudSync}
+                className="shrink-0 font-black text-sky-600 hover:underline"
+              >
+                分享链接
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-1.5 text-slate-600">
+                <Cloud className="h-4 w-4 text-slate-400" />
+                成绩已存在本机，开启云同步即可在 iPad / 手机自动共享
+              </span>
+              <button
+                type="button"
+                onClick={onOpenCloudSync}
+                className="shrink-0 rounded-xl bg-sky-500 px-2.5 py-1 text-[11px] font-black text-white"
+              >
+                开启云同步
+              </button>
+            </>
+          )}
         </div>
 
         {/* Newly Unlocked Achievements */}
